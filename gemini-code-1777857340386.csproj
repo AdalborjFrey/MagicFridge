@@ -1,0 +1,150 @@
+using BepInEx;
+using HarmonyLib;
+using UnityEngine;
+using Unity.Netcode;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace InfiniteFridgeMod
+{
+    [BepInPlugin("com.tuusuario.infinitefridge", "Infinite Fridge", "1.0.0")]
+    public class InfiniteFridgePlugin : BaseUnityPlugin
+    {
+        private readonly Harmony harmony = new Harmony("com.tuusuario.infinitefridge");
+
+        void Awake()
+        {
+            harmony.PatchAll();
+            Logger.LogInfo("¡El mod Infinite Fridge ha cargado correctamente!");
+        }
+    }
+
+    // Estructura para guardar la información en memoria
+    public class StoredItem
+    {
+        public Item itemPrefab;
+        public int scrapValue;
+    }
+
+    public static class FridgeStorage
+    {
+        // Inventario infinito compartido
+        public static List<StoredItem> items = new List<StoredItem>();
+    }
+
+    // =========================================================
+    // 1. HACER QUE EL REFRI SIEMPRE ESTÉ DISPONIBLE EN LA TIENDA
+    // =========================================================
+    [HarmonyPatch(typeof(Terminal), "RotateShipDecorSelection")]
+    public class FridgeAlwaysInStorePatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(Terminal __instance)
+        {
+            // Buscamos el objeto "Fridge" en la lista maestra de desbloqueables
+            UnlockableItem fridge = StartOfRound.Instance.unlockablesList.unlockables
+                .FirstOrDefault(u => u.unlockableName.ToLower().Contains("fridge"));
+            
+            // Si existe y no está en la rotación actual, lo forzamos a entrar
+            if (fridge != null && !__instance.ShipDecorSelection.Contains(fridge))
+            {
+                __instance.ShipDecorSelection.Add(fridge);
+            }
+        }
+    }
+
+    // =========================================================
+    // 2. METER OBJETOS AL REFRI (Al presionar soltar "G" cerca)
+    // =========================================================
+    [HarmonyPatch(typeof(PlayerControllerB), "DiscardHeldObject")]
+    public class StoreItemInFridgePatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(PlayerControllerB __instance)
+        {
+            if (__instance.currentlyHeldObjectServer == null) return true;
+
+            // Busca el refrigerador en la nave. 
+            GameObject fridge = GameObject.Find("Fridge(Clone)"); 
+            if (fridge != null)
+            {
+                // Verifica si el jugador está a menos de 3 metros del refrigerador
+                float distance = Vector3.Distance(__instance.transform.position, fridge.transform.position);
+                if (distance < 3.0f) 
+                {
+                    GrabbableObject heldObj = __instance.currentlyHeldObjectServer;
+                    
+                    // Guardamos las propiedades clave del objeto
+                    FridgeStorage.items.Add(new StoredItem { 
+                        itemPrefab = heldObj.itemProperties,
+                        scrapValue = heldObj.scrapValue 
+                    });
+
+                    // Lo destruimos en la red para que desaparezca para todos
+                    heldObj.gameObject.GetComponent<NetworkObject>().Despawn();
+                    __instance.currentlyHeldObjectServer = null;
+                    
+                    HUDManager.Instance.DisplayTip("Refrigerador", "Objeto almacenado infinitamente.");
+                    
+                    return false; // Cancela la acción normal de tirar el objeto al piso
+                }
+            }
+            return true;
+        }
+    }
+
+    // =========================================================
+    // 3. SACAR OBJETOS DESDE LA TERMINAL
+    // =========================================================
+    [HarmonyPatch(typeof(Terminal), "ParsePlayerSentence")]
+    public class TerminalExtractPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Terminal __instance, ref TerminalNode __result)
+        {
+            // Leemos lo que escribió el jugador
+            string text = __instance.screenText.text.Substring(__instance.screenText.text.Length - __instance.textAdded).ToLower().Trim();
+            
+            // Si el comando empieza con "sacar" (puedes cambiarlo a "retrieve" o "fridge")
+            if (text.StartsWith("sacar"))
+            {
+                if (FridgeStorage.items.Count > 0)
+                {
+                    // Tomamos el último objeto guardado
+                    StoredItem itemData = FridgeStorage.items.Last();
+                    FridgeStorage.items.RemoveAt(FridgeStorage.items.Count - 1);
+
+                    // Solo el Host puede spawnear objetos por red. 
+                    // (En un mod 100% online, un cliente enviaría un ServerRPC aquí)
+                    if (NetworkManager.Singleton.IsServer)
+                    {
+                        // Aparece frente a la terminal
+                        Vector3 spawnPos = __instance.transform.position + __instance.transform.forward * 1.5f;
+                        GameObject obj = UnityEngine.Object.Instantiate(itemData.itemPrefab.spawnPrefab, spawnPos, Quaternion.identity);
+                        
+                        GrabbableObject grabbable = obj.GetComponent<GrabbableObject>();
+                        grabbable.fallTime = 0f;
+                        grabbable.SetScrapValue(itemData.scrapValue);
+                        
+                        obj.GetComponent<NetworkObject>().Spawn();
+                    }
+
+                    TerminalNode node = ScriptableObject.CreateInstance<TerminalNode>();
+                    node.clearPreviousText = true;
+                    node.displayText = $"Se ha extraído un {itemData.itemPrefab.itemName} del refrigerador.\n\n";
+                    __result = node;
+                    return false; // Interceptamos para que el juego no tire error de comando inválido
+                }
+                else
+                {
+                    TerminalNode node = ScriptableObject.CreateInstance<TerminalNode>();
+                    node.clearPreviousText = true;
+                    node.displayText = "El refrigerador está vacío o no eres el host.\n\n";
+                    __result = node;
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+}
